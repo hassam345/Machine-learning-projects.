@@ -1,0 +1,43 @@
+# ==================== PROBLEM 19: ERROR ANALYSIS & MODEL DEBUGGING ====================
+def p19():
+    base = base_model(10).fit(texts[TR], y[TR]); p = base.predict_proba(texts)[:, 1]; pred = (p >= 0.5).astype(int); dv = VA
+    fn = (pred == 0) & (y == 1) & dv; fp = (pred == 1) & (y == 0) & dv
+    print(f"Dev set = validation groups ({dv.sum()} messages, {y[dv].sum()} spam). Baseline: F1 {f1_score(y[dv], pred[dv]):.4f}, precision {precision_score(y[dv], pred[dv]):.4f}, recall {recall_score(y[dv], pred[dv]):.4f}; missed spam (FN) = {fn.sum()}, wrongly blocked (FP) = {fp.sum()}")
+    extra = {"length": pd.cut(NUM.n_chars, [0, 30, 60, 100, 140, 1000]).astype(str).values, "url": NUM.has_url.map({0: "no url", 1: "url"}).values, "currency": NUM.has_currency.map({0: "no currency", 1: "currency sign"}).values,
+             "digit_run": pd.cut(NUM.max_digit_run, [-1, 0, 4, 20]).astype(str).values, "caps": pd.cut(NUM.n_upper, [-1, 2, 8, 20, 500]).astype(str).values, "exclaim": np.minimum(NUM.n_exclaim, 2).astype(str).values}
+    rows = []
+    for name, vals in extra.items():
+        for lv in pd.unique(vals):
+            m = dv & (vals == lv)
+            if m.sum() < 40: continue
+            sp, hm = m & (y == 1), m & (y == 0)
+            rows.append(dict(slice=f"{name}={lv}", n=int(m.sum()), spam_rate=y[m].mean(), FN_rate=(fn & m).sum() / max(sp.sum(), 1), FP_rate=(fp & m).sum() / max(hm.sum(), 1), n_FN=int((fn & m).sum()), n_FP=int((fp & m).sum()),
+                             AUC=auc(y[m], p[m]) if 0 < y[m].mean() < 1 else np.nan))
+    S = pd.DataFrame(rows).sort_values("FN_rate", ascending=False); print("\n1) SLICE ANALYSIS (dev): where does the model miss spam / block good SMS?"); show(S, 3)
+
+    loss = -(y * np.log(np.clip(p, 1e-6, 1)) + (1 - y) * np.log(np.clip(1 - p, 1e-6, 1))); tree = DecisionTreeRegressor(max_depth=3, min_samples_leaf=25, random_state=0).fit(NUM[dv], loss[dv])
+    print("\n2) AUTOMATIC FAILURE-MODE DISCOVERY (depth-3 tree on per-message log-loss; high leaves = failure modes)"); print(export_text(tree, feature_names=NUMC, decimals=2))
+    print("3) WHAT DO THE MISSED SPAM MESSAGES HAVE IN COMMON? (dev)"); cmp = pd.DataFrame({"missed spam (FN)": NUM[fn].mean(), "caught spam (TP)": NUM[(pred == 1) & (y == 1) & dv].mean()}).T; show(cmp[["n_chars", "n_digits", "n_upper", "has_url", "has_currency", "max_digit_run"]], 2)
+    print("  missed spam, first 60 characters:"); [print("   -", texts[i][:60].replace("\n", " ")) for i in np.where(fn)[0][:5]]
+    print("  wrongly blocked good messages, first 60 characters:"); [print("   -", texts[i][:60].replace("\n", " ")) for i in np.where(fp)[0][:4]]
+    print("\nFAILURE MODES: (F1) spam with few digits and no long phone number / short code is missed (missed spam has about half the digits of caught spam); (F2) the worst leaf of the loss tree = messages with 2-12 digits and long average word length; (F3) the word model cannot read spelling variants of spam words; (F4) the 0.5 threshold is not tuned to the cost of a blocked good SMS.")
+
+    # fixes are designed on dev (train on TR -> dev), then confirmed on the untouched test (train on TR+VA -> TE)
+    wv = lambda: TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True); cv = lambda: TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), min_df=3, sublinear_tf=True)
+    NumT = NumFeatures
+    fixes = {"F0 baseline (word TF-IDF)": (lambda: make_pipeline(wv(), LogisticRegression(C=10, max_iter=3000)), False), "F1 + char n-grams": (lambda: make_pipeline(make_union(wv(), cv()), LogisticRegression(C=10, max_iter=3000)), False),
+             "F2 + hand-made numeric features": (lambda: make_pipeline(make_union(wv(), NumT()), LogisticRegression(C=10, max_iter=3000)), False), "F3 = F1 + F2": (lambda: make_pipeline(make_union(wv(), cv(), NumT()), LogisticRegression(C=10, max_iter=3000)), False), "F4 = F3 + threshold tuned on dev": (lambda: make_pipeline(make_union(wv(), cv(), NumT()), LogisticRegression(C=10, max_iter=3000)), True)}
+    rows = []
+    for name, (mk, tune) in fixes.items():
+        r_ = {"fix": name}
+        for tag, trm, evm in [("dev", TR, VA), ("test", TR | VA, TE)]:
+            m = mk().fit(texts[trm], y[trm]); pp = m.predict_proba(texts[evm])[:, 1]
+            if tune and tag == "dev":
+                mt = mk().fit(texts[TR], y[TR]); pv = mt.predict_proba(texts[VA])[:, 1]; grid = np.linspace(0.05, 0.6, 56)
+                thr = grid[int(np.argmax([f1_score(y[VA], pv >= u) for u in grid]))]
+            t_ = thr if tune else 0.5; pr = (pp >= t_).astype(int); r_[f"PR_AUC_{tag}"] = average_precision_score(y[evm], pp); r_[f"F1_{tag}"] = f1_score(y[evm], pr); r_[f"FN_{tag}"] = int(((pr == 0) & (y[evm] == 1)).sum()); r_[f"FP_{tag}"] = int(((pr == 1) & (y[evm] == 0)).sum())
+        r_["thr"] = thr if tune else 0.5; rows.append(r_)
+    R = pd.DataFrame(rows); print("\n4) FIX VALIDATION (designed on dev, confirmed on the untouched test)"); show(R, 4)
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.7)); t = S.head(8).iloc[::-1]; ax[0].barh(t.slice, t.FN_rate, color="#e45756"); ax[0].set_title("Share of spam that is missed, by slice (dev)", fontsize=9)
+    ax[1].bar(range(len(R)), R.F1_test, color="#4c78a8"); ax[1].set_xticks(range(len(R))); ax[1].set_xticklabels(["F0", "F1", "F2", "F3", "F4"]); ax[1].set_ylim(0.85, 1); ax[1].set_title("Test F1 after fixes"); savefig("fig_p19_1")
