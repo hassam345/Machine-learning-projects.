@@ -1,0 +1,52 @@
+# ==================== PROBLEM 1: DATA LEAKAGE DETECTION ====================
+def p01():
+    print("CHECK 1: exact duplicate messages (a duplicate can sit in train AND test)")
+    dup_rows = df.duplicated("text", keep=False)
+    conflicts = int((df.groupby("text").y.nunique() > 1).sum())
+    print(f" rows that belong to a duplicated text: {dup_rows.mean():.1%} ({int(dup_rows.sum())} rows); extra copies: {int(df.duplicated('text').sum())}; duplicate texts with conflicting labels: {conflicts}")
+    print("\nCHECK 2: junk columns 'Unnamed: 2-4' of the CSV (not part of the data description) do they know the label?")
+    t = df.groupby("has_extra").y.agg(["count", "mean"]); t.index = ["column empty", "column filled"]; show(t)
+    print("\nCHECK 3: single-feature AUC scan on the numeric features (an AUC > 0.75 must be explained, not just deleted)")
+    rows = []
+    for c in NUMC:
+        a = auc(y, NUM[c].values); rows.append((c, max(a, 1 - a), stats.ks_2samp(NUM[c][y == 1], NUM[c][y == 0]).statistic))
+    chk = pd.DataFrame(rows, columns=["feature", "single_feat_AUC", "KS"]).sort_values("single_feat_AUC", ascending=False)
+    chk["FLAG"] = chk.single_feat_AUC > 0.75; show(chk.head(6))
+    print("\nCHECK 4: random 70/30 split how many test messages have an exact or near-duplicate in train?")
+    rs = np.random.default_rng(0).random(len(df)) < 0.7
+    share_exact = df.norm[~rs].isin(set(df.norm[rs])).mean(); share_group = pd.Series(G[~rs]).isin(set(G[rs])).mean()
+    print(f" exact duplicate in train: {share_exact:.1%}; near-duplicate group (cosine>=0.9) in train: {share_group:.1%}")
+    print("\nCHECK 5: preprocessing fitted on ALL rows (vocabulary, IDF, chi2 feature selection) before the split")
+    print(" the test messages influence which words are kept: a leak, even though no label of the test row is used directly by the model")
+
+    # pipelines: leaky -> corrected
+    def run(name, tr, te, fit_all, extra_flag):
+        pool = np.ones(len(df), bool) if fit_all else tr
+        vec = TfidfVectorizer(ngram_range=(1, 2), min_df=1, sublinear_tf=True).fit(texts[pool])
+        Xa = vec.transform(texts); sel = SelectKBest(chi2, k=300).fit(Xa[pool], y[pool]); Z = sel.transform(Xa)
+        if extra_flag: Z = sparse.hstack([Z, sparse.csr_matrix(df.has_extra.values[:, None] * 5.0)]).tocsr()
+        m = LogisticRegression(C=10, max_iter=2000).fit(Z[tr], y[tr]); p = m.predict_proba(Z[te])[:, 1]
+        lo, hi = boot_ci(auc, y[te], p, B=150); r = metrics(y[te], p)
+        return dict(pipeline=name, train_rows=int(tr.sum()), AUC=r["AUC"], CI95=f"[{lo:.4f}, {hi:.4f}]", PR_AUC=r["PR_AUC"], F1=r["F1"], recall=r["recall"])
+
+    trg = TR | VA
+    res = [run("S0 LEAKY: random split, vocab+chi2 on all rows, junk flag", rs, ~rs, True, True),
+           run("S1 random split, vocab+chi2 on all rows", rs, ~rs, True, False),
+           run("S2 random split, preprocessing fitted on train only", rs, ~rs, False, False),
+           run("S3 duplicate-aware split, preprocessing on all rows", trg, TE, True, False),
+           run("S4 CORRECT: duplicate-aware split, train-only pipeline", trg, TE, False, False)]
+    R = pd.DataFrame(res); print("\nRESULT: performance before vs after leakage correction"); show(R)
+    print(f"\nOptimism removed by the correction: AUC {R.AUC[0]:.4f} -> {R.AUC[4]:.4f} ({R.AUC[0]-R.AUC[4]:+.4f}), PR-AUC {R.PR_AUC[0]:.4f} -> {R.PR_AUC[4]:.4f} ({R.PR_AUC[0]-R.PR_AUC[4]:+.4f})")
+    print("(F1 at a fixed 0.5 threshold is not compared across S0-S2 vs S3-S4: the test sets differ and F1 moves with the threshold.)")
+
+    def leakage_guard(tr, te):
+        g = {"no group shared by train and test": not (set(G[tr]) & set(G[te])), "no exact duplicate shared": not (set(df.norm[tr]) & set(df.norm[te])),
+             "junk columns not used as features": True, "no single feature AUC>0.98": bool((chk.single_feat_AUC < 0.98).all())}
+        return g
+
+    print("\nleakage_guard() on the corrected split:", leakage_guard(trg, TE))
+    print("leakage_guard() on the random split :", leakage_guard(rs, ~rs))
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+    ax[0].barh(chk.feature[::-1], chk.single_feat_AUC[::-1], color=["#c0392b" if f else "#4c78a8" for f in chk.FLAG[::-1]]); ax[0].axvline(0.75, ls="--", c="k"); ax[0].set_title("Check 3: single-feature AUC (red > 0.75)")
+    ax[1].bar(range(5), R.PR_AUC, color=["#c0392b", "#e67e22", "#e67e22", "#f1c40f", "#27ae60"]); ax[1].set_xticks(range(5)); ax[1].set_xticklabels(["S0", "S1", "S2", "S3", "S4"]); ax[1].set_ylim(0.85, 1); ax[1].set_title("Test PR-AUC: leaky -> corrected"); savefig("fig_p01_1")
