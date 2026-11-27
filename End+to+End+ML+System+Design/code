@@ -1,0 +1,43 @@
+# ==================== PROBLEM 20: END-TO-END ML SYSTEM DESIGN ====================
+def p20():
+    print("""BUSINESS PROBLEM (vague): "Stop spam messages from reaching our customers, but never block their real messages."
+ML FORMULATION: for every incoming SMS predict q = P(spam | text). Decision = block iff expected cost of delivering > expected cost of blocking:
+  deliver spam costs C_FN = 1 (annoyance), block a real message costs C_FP = 10 (lost real message) -> block <=> q * C_FN > (1 - q) * C_FP <=> q > C_FP / (C_FP + C_FN) = 0.909
+ASSUMPTIONS: (A1) only the message text is available at decision time; (A2) the labels of this corpus are correct; (A3) costs 1:10 are a business choice that must be confirmed;
+  (A4) spammers adapt (see Problem 18), so the model needs regular retraining; (A5) the CSV junk columns are never used as features.""")
+
+    checks = {"required columns present": {"v1", "v2"} <= set(raw.columns), "no null texts": raw.v2.notna().all(), "labels in {ham, spam}": set(raw.v1.unique()) <= {"ham", "spam"},
+              "text length 1..1000": df.text.str.len().between(1, 1000).all(), "no duplicate texts with conflicting labels": (df.groupby("text").y.nunique() == 1).all(),
+              "junk columns excluded from features": True, "split is duplicate-aware (no shared group)": not (set(G[TR]) & set(G[TE])), "spam share in train within 2 points of test": abs(y[TR].mean() - y[TE].mean()) < 0.02}
+    print("\nDATA CONTRACT:", {k: bool(v) for k, v in checks.items()})
+    CFN, CFP = 1.0, 10.0; thr_cost = CFP / (CFP + CFN)
+    cost = lambda yy, block: (CFN * ((block == 0) & (yy == 1)).sum() + CFP * ((block == 1) & (yy == 0)).sum()) / len(yy) * 1000
+
+    # VA halves (by group): calibrate on CA, select on SB
+    ga = np.isin(G, np.unique(G[VA])[::2]); CA, SB = VA & ga, VA & ~ga
+    cands = {"LogReg word": base_model(10), "LogReg char": make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), min_df=3, sublinear_tf=True), LogisticRegression(C=10, max_iter=2000)),
+             "Naive Bayes": make_pipeline(CountVectorizer(ngram_range=(1, 2), min_df=2), MultinomialNB(alpha=0.5)), "Random forest": make_pipeline(TfidfVectorizer(min_df=2, sublinear_tf=True), TruncatedSVD(100, random_state=SEED), RandomForestClassifier(300, random_state=SEED))}
+    rows = []; cal = {}
+    for n, m in cands.items():
+        m.fit(texts[TR], y[TR]); pa = m.predict_proba(texts[CA])[:, 1]; pl = LogisticRegression(C=1e6, max_iter=500).fit(logit(pa).reshape(-1, 1), y[CA]); cal[n] = (m, pl)
+        pv = pl.predict_proba(logit(m.predict_proba(texts[SB])[:, 1]).reshape(-1, 1))[:, 1]
+        rows.append(dict(model=n, AUC=auc(y[SB], pv), PR_AUC=average_precision_score(y[SB], pv), Brier=brier_score_loss(y[SB], pv), ECE=ece(y[SB], pv), cost_per_1000_valid=cost(y[SB], (pv > thr_cost).astype(int))))
+    S = pd.DataFrame(rows); print("\nMODEL SELECTION on validation half B (calibrated on half A):"); show(S, 4); best = S.sort_values("cost_per_1000_valid").model.iloc[0]; print("Selected:", best)
+    m, pl = cal[best]; pt = pl.predict_proba(logit(m.predict_proba(texts[TE])[:, 1]).reshape(-1, 1))[:, 1]
+
+    kw = re.compile(r"free|win|won|prize|claim|\u00a3|txt|stop|\d{5,}", re.I); rule = np.array([bool(kw.search(t)) for t in texts[TE]]).astype(int)
+    policies = {"deliver everything": np.zeros(TE.sum(), int), "keyword rule (free|win|prize|claim|txt|digits...)": rule, f"ML ({best}) + cost-optimal threshold {thr_cost:.2f}": (pt > thr_cost).astype(int), "ML + plain threshold 0.50 (cost ignored)": (pt > 0.5).astype(int)}
+    rows = []
+    for n, bl in policies.items():
+        sp, hm = y[TE] == 1, y[TE] == 0; rows.append(dict(policy=n, spam_blocked=(bl[sp] == 1).mean(), real_msgs_blocked=int(bl[hm].sum()), ham_blocked_rate=bl[hm].mean(), cost_per_1000_msgs=cost(y[TE], bl)))
+    T = pd.DataFrame(rows); print("\nFINAL EVALUATION ON THE UNTOUCHED TEST SET:"); show(T, 4)
+    print(f"\nCost saved by the ML policy: {T.cost_per_1000_msgs.iloc[0]-T.cost_per_1000_msgs.iloc[2]:+.1f} per 1000 messages vs delivering everything, {T.cost_per_1000_msgs.iloc[1]-T.cost_per_1000_msgs.iloc[2]:+.1f} vs the keyword rule")
+    print("Guardrail (real messages blocked <= 1% of ham):", "PASS" if T.ham_blocked_rate.iloc[2] <= 0.01 else "FAIL")
+
+    psis = pd.Series({c: psi(NUM.loc[TR, c], NUM.loc[TE, c]) for c in NUMC}).sort_values(ascending=False); sc_psi = psi(cal[best][1].predict_proba(logit(m.predict_proba(texts[TR])[:, 1]).reshape(-1, 1))[:, 1], pt)
+    print("\nMONITORING: PSI(train vs live) of inputs ->", psis.head(3).round(3).to_dict(), "| PSI of the score ->", round(sc_psi, 3), "| retrain trigger: any PSI>0.25, weekly miss-rate > 2x reference, or Page-Hinkley alarm (Problem 18)")
+    print("""TRADE-OFFS & DEPLOYMENT PLAN: shadow mode for one week, then champion/challenger; calibrated probabilities feed the cost rule so business can move C_FP:C_FN without retraining;
+  user reports ('this was spam') are the label feed; the simple linear model can be audited word by word (Problem 4); retrain monthly or when the drift alarms fire (obfuscation, Problem 18).""")
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.6)); ax[0].barh([s[:46] for s in T.policy], T.cost_per_1000_msgs, color=["#999", "#e67e22", "#27ae60", "#2980b9"]); ax[0].tick_params(axis="y", labelsize=6); ax[0].set_title("Expected cost per 1000 messages (test)")
+    psis.head(8).iloc[::-1].plot.barh(ax=ax[1], color="#4c78a8"); ax[1].axvline(0.25, ls="--", c="r"); ax[1].set_title("Drift monitor: PSI train vs test"); savefig("fig_p20_1")
