@@ -1,0 +1,38 @@
+# ==================== PROBLEM 12: MODEL CALIBRATION ====================
+def logit(p): p = np.clip(p, 1e-4, 1 - 1e-4); return np.log(p / (1 - p))
+def calib_slope_intercept(yy, p):
+    m = LogisticRegression(C=1e6, max_iter=500).fit(logit(p).reshape(-1, 1), yy); return float(m.coef_[0, 0]), float(m.intercept_[0])
+
+def p12():
+    # models are trained on TR (60%), calibrators fitted on VA (20%), everything is evaluated on TE (20%)
+    tf = lambda: TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+    base = {"Naive Bayes (counts)": make_pipeline(CountVectorizer(ngram_range=(1, 2), min_df=2), MultinomialNB(alpha=0.5)),
+            "Linear SVM (margin)": make_pipeline(tf(), LinearSVC(C=1.0)),
+            "Random forest (300 trees)": make_pipeline(tf(), TruncatedSVD(100, random_state=SEED), RandomForestClassifier(300, min_samples_leaf=1, n_jobs=1, random_state=SEED)),
+            "Logistic regression C=10": base_model(10)}
+    def score(m, X_): return m.decision_function(X_) if hasattr(m[-1], "decision_function") and not hasattr(m[-1], "predict_proba") else m.predict_proba(X_)[:, 1]
+    rows = []; store = {}
+    for mname, mdl in base.items():
+        mdl.fit(texts[TR], y[TR]); sv = score(mdl, texts[VA]); st = score(mdl, texts[TE]); svm = mname.startswith("Linear")
+        tv, tt = (sv, st) if svm else (logit(sv), logit(st))
+        platt = LogisticRegression(C=1e6, max_iter=500).fit(tv.reshape(-1, 1), y[VA]); iso = IsotonicRegression(out_of_bounds="clip", y_min=0, y_max=1).fit(tv, y[VA])
+        raw = 1 / (1 + np.exp(-st)) if svm else st  # an SVM margin is not a probability: squash it with a plain sigmoid as the 'uncalibrated' version
+        variants = {"raw": raw, "Platt scaling": platt.predict_proba(tt.reshape(-1, 1))[:, 1], "Isotonic": iso.predict(tt)}
+        for vname, p in variants.items():
+            sl, ic = calib_slope_intercept(y[TE], p)
+            rows.append(dict(model=mname, calibration=vname, ECE=ece(y[TE], p), Brier=brier_score_loss(y[TE], p), logloss=log_loss(y[TE], np.clip(p, 1e-4, 1 - 1e-4)), slope=sl, intercept=ic, AUC=auc(y[TE], p), mean_pred=p.mean(), observed=y[TE].mean()))
+            store[(mname, vname)] = p
+    R = pd.DataFrame(rows); show(R, 4); print("\nImprovement vs raw (positive = better), bootstrap 95% CI for the Brier gain:")
+    for (mname, vname), p in store.items():
+        if vname == "raw": continue
+        p0 = store[(mname, "raw")]; d = lambda yy, a, b: brier_score_loss(yy, a) - brier_score_loss(yy, b); lo, hi = boot_ci(d, y[TE], p0, p, B=200)
+        print(f" {mname:27s} {vname:14s} ECE {ece(y[TE], p0):.4f} -> {ece(y[TE], p):.4f} | Brier gain {d(y[TE], p0, p):+.5f} CI[{lo:+.5f}, {hi:+.5f}]")
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+    for a_, mname in zip(ax, ["Naive Bayes (counts)", "Random forest (300 trees)"]):
+        for vname, c in [("raw", "#c0392b"), ("Platt scaling", "#2980b9"), ("Isotonic", "#27ae60")]:
+            p = store[(mname, vname)]; o = np.argsort(p); xs, ys_ = [], []
+            for idx in np.array_split(o, 8): xs.append(p[idx].mean()); ys_.append(y[TE][idx].mean())
+            a_.plot(xs, ys_, "o-", c=c, label=vname)
+        a_.plot([0, 1], [0, 1], "k--"); a_.set_title(mname + " reliability (test)", fontsize=9); a_.legend(); a_.set_xlabel("mean predicted"); a_.set_ylabel("observed spam rate")
+    savefig("fig_p12_1")
