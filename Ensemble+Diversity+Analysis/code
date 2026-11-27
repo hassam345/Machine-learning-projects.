@@ -1,0 +1,38 @@
+# ==================== PROBLEM 16: ENSEMBLE DIVERSITY ====================
+def rank01(p): return stats.rankdata(p) / len(p)
+
+def p16():
+    wv = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True).fit(texts[TR]); cv_ = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), min_df=3, sublinear_tf=True).fit(texts[TR])
+    W, Ch = wv.transform(texts), cv_.transform(texts); svd = TruncatedSVD(100, random_state=SEED).fit(W[TR]); S = svd.transform(W); Nn = StandardScaler().fit(NUM[TR]).transform(NUM); SN = np.hstack([S, Nn])
+    members = {"LogReg word C=10": (LogisticRegression(C=10, max_iter=2000), W), "LogReg word C=0.5": (LogisticRegression(C=0.5, max_iter=2000), W), "LogReg char C=10": (LogisticRegression(C=10, max_iter=2000), Ch),
+               "Naive Bayes word": (MultinomialNB(alpha=0.3), W), "Linear SVM word": (LinearSVC(C=0.5), W), "KNN k=15 (cosine)": (KNeighborsClassifier(15, metric="cosine", algorithm="brute"), W),
+               "RandomForest (SVD+num)": (RandomForestClassifier(200, min_samples_leaf=2, random_state=SEED), SN), "HGB (SVD+num)": (HGB(max_iter=150, learning_rate=0.08, random_state=SEED), SN),
+               "MLP(32) (SVD+num)": (MLPClassifier((32,), alpha=1e-2, max_iter=400, early_stopping=True, random_state=SEED), SN), "Tree depth 5 (numeric)": (DecisionTreeClassifier(max_depth=5, min_samples_leaf=15, random_state=SEED), Nn)}
+    PV, PT = {}, {}
+    for n, (m, Xm) in members.items():
+        m.fit(Xm[TR], y[TR]); f = (lambda A: m.decision_function(A)) if isinstance(m, LinearSVC) else (lambda A: m.predict_proba(A)[:, 1]); PV[n], PT[n] = f(Xm[VA]), f(Xm[TE])
+    names = list(members); PVd = pd.DataFrame({n: rank01(v) for n, v in PV.items()}); Cm = PVd.corr(); off = Cm.values[np.triu_indices(len(names), 1)]
+    resid = pd.DataFrame(PV).apply(rank01).sub(y[VA], axis=0).corr(); top = PVd.apply(lambda c: (c >= c.quantile(0.9)).astype(int)); dis = np.array([[(top[a] != top[b]).mean() for b in names] for a in names])
+    print(f"Mean pairwise (rank) correlation of predictions (valid): {off.mean():.3f} (min {off.min():.3f}, max {off.max():.3f})")
+    print(f"Mean pairwise residual correlation: {resid.values[np.triu_indices(len(names), 1)].mean():.3f}; mean top-10% disagreement: {dis[np.triu_indices(len(names), 1)].mean():.3f}")
+    single = pd.DataFrame({"PR_AUC_valid": {n: average_precision_score(y[VA], PV[n]) for n in names}, "PR_AUC_test": {n: average_precision_score(y[TE], PT[n]) for n in names}}); print("\nIndividual models:"); show(single.sort_values("PR_AUC_valid", ascending=False), 4)
+    pairs = sorted([(Cm.iloc[i, j], names[i], names[j]) for i in range(len(names)) for j in range(i)], reverse=True)[:4]; print("\nMost redundant pairs (corr):", [(a, b, round(float(c), 3)) for c, a, b in pairs])
+
+    from scipy.cluster.hierarchy import linkage, fcluster; from scipy.spatial.distance import squareform
+    D = 1 - Cm.values; np.fill_diagonal(D, 0); cl = fcluster(linkage(squareform(D, checks=False), "average"), t=0.10, criterion="distance")
+    keep = [max([n for n, c in zip(names, cl) if c == k], key=lambda n: single.PR_AUC_valid[n]) for k in np.unique(cl)]
+    sel = [single.PR_AUC_valid.idxmax()]; ens = lambda S_, P, mk: average_precision_score(y[mk], np.mean([rank01(P[n]) for n in S_], 0)); cur = ens(sel, PV, VA)
+    while True:
+        cand = {n: ens(sel + [n], PV, VA) for n in names if n not in sel}
+        if not cand or max(cand.values()) <= cur + 1e-4: break
+        n = max(cand, key=cand.get); sel.append(n); cur = cand[n]
+    R = pd.DataFrame([dict(ensemble=f"all {len(names)} models (rank average)", n=len(names), PR_AUC_valid=ens(names, PV, VA), PR_AUC_test=ens(names, PT, TE)),
+                      dict(ensemble="after clustering-based redundancy removal", n=len(keep), PR_AUC_valid=ens(keep, PV, VA), PR_AUC_test=ens(keep, PT, TE)),
+                      dict(ensemble="greedy forward selection", n=len(sel), PR_AUC_valid=ens(sel, PV, VA), PR_AUC_test=ens(sel, PT, TE)),
+                      dict(ensemble="best single model (by valid PR-AUC)", n=1, PR_AUC_valid=single.PR_AUC_valid.max(), PR_AUC_test=single.PR_AUC_test[single.PR_AUC_valid.idxmax()])])
+    print("\nKept after redundancy removal:", keep); print("Greedy selection:", sel); print("\nENSEMBLE RESULTS"); show(R, 4)
+    print(f"Mean pairwise correlation: all models {off.mean():.3f} -> kept models {PVd[keep].corr().values[np.triu_indices(len(keep), 1)].mean():.3f}")
+
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.2)); im = ax[0].imshow(Cm.values, vmin=0.2, vmax=1.0, cmap="viridis"); ax[0].set_xticks(range(len(names))); ax[0].set_xticklabels(names, rotation=90, fontsize=6)
+    ax[0].set_yticks(range(len(names))); ax[0].set_yticklabels(names, fontsize=6); plt.colorbar(im, ax=ax[0]); ax[0].set_title("Prediction (rank) correlation, valid")
+    ax[1].barh(R.ensemble.str[:34], R.PR_AUC_test, color="#4c78a8"); ax[1].set_xlim(R.PR_AUC_test.min() - .02, 1.0); ax[1].set_title("Test PR-AUC"); savefig("fig_p16_1")
