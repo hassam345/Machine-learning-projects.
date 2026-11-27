@@ -1,0 +1,38 @@
+# ==================== PROBLEM 10: CLASS-IMBALANCE STRATEGY COMPARISON ====================
+def smote(Xm, ym, k=5, seed=0):
+    """Minimal SMOTE: synthesise minority points on segments to their k nearest minority neighbours (1:1 balance)."""
+    r = np.random.default_rng(seed); sc = StandardScaler().fit(Xm); Z = sc.transform(Xm); P = Z[ym == 1]; n_new = int((ym == 0).sum() - len(P))
+    nbr = NearestNeighbors(n_neighbors=k + 1).fit(P).kneighbors(P, return_distance=False)[:, 1:]
+    i = r.integers(0, len(P), n_new); j = nbr[i, r.integers(0, k, n_new)]; S = P[i] + r.random((n_new, 1)) * (P[j] - P[i])
+    return np.vstack([Xm, sc.inverse_transform(S)]), np.r_[ym, np.ones(n_new, int)]
+
+def p10():
+    # spam is only 13.4%; to make the imbalance harder the TRAIN set is thinned to 4% spam (all ham kept, 1 in 3.5 spam kept); validation/test keep the natural ratio
+    r0 = np.random.default_rng(3); tr_idx = np.where(TR)[0]; sp = tr_idx[y[tr_idx] == 1]; keep_sp = r0.choice(sp, int(0.04 / 0.96 * (y[tr_idx] == 0).sum()), replace=False)
+    sub = np.sort(np.r_[tr_idx[y[tr_idx] == 0], keep_sp]); print(f"Natural spam share {y.mean():.2%}. Training set for this problem: {len(sub)} messages, {y[sub].sum()} spam ({y[sub].mean():.2%}); test: {TE.sum()} messages, {y[TE].sum()} spam")
+    vec = TfidfVectorizer(min_df=3, sublinear_tf=True, stop_words="english").fit(texts[sub]); W = vec.transform(texts); sel = SelectKBest(chi2, k=150).fit(W[sub], y[sub])
+    Fm = np.hstack([sel.transform(W).toarray(), StandardScaler().fit(NUM.values[sub]).transform(NUM.values)]); C_FN, C_FP = 1.0, 10.0  # spam delivered = 1, legitimate SMS blocked = 10
+    pos, neg = np.where(y[sub] == 1)[0], np.where(y[sub] == 0)[0]; r = np.random.default_rng(0)
+    over = np.r_[neg, r.choice(pos, len(neg))]; under = np.r_[pos, r.choice(neg, len(pos) * 2)]; Xtr, ytr = Fm[sub], y[sub]; Xs_, ys_ = smote(Xtr, ytr)
+    lr = lambda **kw: LogisticRegression(C=1, max_iter=3000, **kw)
+    fits = {"1 baseline (no handling)": lr().fit(Xtr, ytr), "2 class weighting (balanced)": lr(class_weight="balanced").fit(Xtr, ytr), "3 random oversampling": lr().fit(Xtr[over], ytr[over]),
+            "4 random undersampling (2:1)": lr().fit(Xtr[under], ytr[under]), "5 SMOTE": lr().fit(Xs_, ys_)}
+    cost = lambda yy, pred: (C_FN * ((pred == 0) & (yy == 1)).sum() + C_FP * ((pred == 1) & (yy == 0)).sum()) / len(yy) * 1000
+    rows = []; curves = {}
+    for name, m in fits.items():
+        pv, pt = m.predict_proba(Fm[VA])[:, 1], m.predict_proba(Fm[TE])[:, 1]; ths = np.unique(np.quantile(pv, np.linspace(0.5, 0.999, 150)))
+        t_best = ths[np.argmin([cost(y[VA], (pv >= t).astype(int)) for t in ths])]; lo, hi = boot_ci(average_precision_score, y[TE], pt, B=100)
+        for tname, t in [("thr=0.5", 0.5), ("thr tuned on valid", t_best)]:
+            pr = (pt >= t).astype(int)
+            rows.append(dict(strategy=name, threshold=tname, thr=t, PR_AUC=average_precision_score(y[TE], pt), PR_AUC_CI=f"[{lo:.3f}, {hi:.3f}]", ROC_AUC=auc(y[TE], pt), Brier=brier_score_loss(y[TE], pt),
+                             precision=precision_score(y[TE], pr, zero_division=0), recall=recall_score(y[TE], pr), F1=f1_score(y[TE], pr), cost_per_1000=cost(y[TE], pr)))
+        curves[name] = pt
+    R = pd.DataFrame(rows); show(R.drop(columns="PR_AUC_CI"), 3); print("\nPR-AUC 95% bootstrap CIs:"); print(R.drop_duplicates("strategy")[["strategy", "PR_AUC", "PR_AUC_CI"]].round(3).to_string(index=False))
+    print(f"\nCost model: spam delivered costs {C_FN:.0f}, a legitimate SMS wrongly blocked costs {C_FP:.0f}. Cost of a filter that blocks nothing = {cost(y[TE], np.zeros(TE.sum(), int)):.1f} per 1000; accuracy of 'never block' = {1 - y[TE].mean():.1%}.")
+    best = R[R.threshold != "thr=0.5"].sort_values("cost_per_1000").iloc[0]; print("Lowest-cost configuration:", best.strategy, "| cost/1000 =", round(best.cost_per_1000, 2))
+
+    from sklearn.metrics import precision_recall_curve
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.7))
+    for n_, pt in curves.items(): pr_, rc_, _ = precision_recall_curve(y[TE], pt); ax[0].plot(rc_, pr_, label=n_[:22])
+    ax[0].axhline(y[TE].mean(), c="k", ls=":"); ax[0].set_xlabel("recall"); ax[0].set_ylabel("precision"); ax[0].legend(fontsize=7); ax[0].set_title("Precision-recall (test)")
+    S = R[R.threshold != "thr=0.5"]; ax[1].barh([s[:24] for s in S.strategy], S.cost_per_1000, color="#4c78a8"); ax[1].set_title("Expected cost per 1000 messages (tuned threshold)"); savefig("fig_p10_1")
