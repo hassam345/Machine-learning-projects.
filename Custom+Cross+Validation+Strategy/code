@@ -1,0 +1,37 @@
+# ==================== PROBLEM 5: CUSTOM CROSS-VALIDATION ====================
+class StratifiedGroupKFoldManual:
+    """Own implementation: whole groups go to one fold. Groups (largest first, ties random) are placed one by one in the fold
+    where the spread of the per-class counts over all folds becomes smallest, so every fold keeps the class ratio."""
+    def __init__(self, n_splits=5, seed=0): self.k, self.seed = n_splits, seed
+    def split(self, yy, groups):
+        r = np.random.default_rng(self.seed); ug = np.unique(groups); cnt = {g: np.array([(yy[groups == g] == 0).sum(), (yy[groups == g] == 1).sum()]) for g in ug}
+        order = sorted(ug, key=lambda g: (-cnt[g].sum(), r.random())); tot = np.array([(yy == 0).sum(), (yy == 1).sum()]); fold_cnt = np.zeros((self.k, 2)); assign = {}
+        for g in order:
+            best, best_cost = 0, np.inf
+            for f in range(self.k):
+                tmp = fold_cnt.copy(); tmp[f] += cnt[g]; cost = np.mean(np.std(tmp / tot, axis=0))
+                if cost < best_cost - 1e-12: best, best_cost = f, cost
+            assign[g] = best; fold_cnt[best] += cnt[g]
+        fold = np.array([assign[g] for g in groups])
+        for f in range(self.k): yield np.where(fold != f)[0], np.where(fold == f)[0]
+
+def p05():
+    dev = TR | VA; idx = np.where(dev)[0]; yd, gd, td = y[idx], G[idx], texts[idx]
+    schemes = {"Shuffled KFold (5) [standard]": lambda: KFold(5, shuffle=True, random_state=0).split(idx),
+               "StratifiedKFold(5)": lambda: StratifiedKFold(5, shuffle=True, random_state=0).split(idx, yd),
+               "GroupKFold(5) by duplicate group": lambda: GroupKFold(5).split(idx, groups=gd),
+               "Stratified-group KFold [ours, manual]": lambda: StratifiedGroupKFoldManual(5, 0).split(yd, gd)}
+    mk = lambda: base_model(10); true = metrics(y[TE], mk().fit(texts[dev], y[dev]).predict_proba(texts[TE])[:, 1]); rows = []
+    print(f"Hold-out test (never used in any CV, duplicate groups kept apart): AUC {true['AUC']:.4f}, PR-AUC {true['PR_AUC']:.4f}, F1 {true['F1']:.4f}\n")
+    for sname, gen in schemes.items():
+        a, pr, f1, spam_share, leak = [], [], [], [], []
+        for tr_, te_ in gen():
+            p = mk().fit(td[tr_], yd[tr_]).predict_proba(td[te_])[:, 1]; r = metrics(yd[te_], p); a.append(r["AUC"]); pr.append(r["PR_AUC"]); f1.append(r["F1"]); spam_share.append(yd[te_].mean())
+            leak.append(pd.Series(gd[te_]).isin(set(gd[tr_])).mean())
+        rows.append(dict(scheme=sname, CV_AUC=np.mean(a), CV_PR_AUC=np.mean(pr), CV_PR_std=np.std(pr), CV_F1=np.mean(f1), optimism_PR=np.mean(pr) - true["PR_AUC"], fold_spam_share_sd=np.std(spam_share), test_rows_with_dup_in_train=np.mean(leak)))
+    R = pd.DataFrame(rows); show(R, 4)
+    print("\nWhy the standard K-fold is invalid here: (1) 12% of the messages are exact or near copies of another message, so shuffled folds put a copy of the test message into the training fold (last column); (2) GroupKFold removes that leak but ignores the class ratio, so the spam share changes from fold to fold; (3) the manual stratified-group scheme removes the leak AND keeps the spam share equal in every fold.")
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.6)); lab = ["KFold", "Stratified", "GroupKFold", "Strat-group"]
+    ax[0].bar(range(4), R.CV_PR_AUC, yerr=R.CV_PR_std, color=["#c0392b", "#e67e22", "#2980b9", "#27ae60"]); ax[0].axhline(true["PR_AUC"], c="k", ls="--", label="hold-out PR-AUC"); ax[0].set_xticks(range(4)); ax[0].set_xticklabels(lab, fontsize=8); ax[0].set_ylim(0.9, 1); ax[0].legend(); ax[0].set_title("CV estimate vs hold-out")
+    ax[1].bar(range(4), R.fold_spam_share_sd, color="#4c78a8"); ax[1].set_xticks(range(4)); ax[1].set_xticklabels(lab, fontsize=8); ax[1].set_title("SD of spam share across folds"); savefig("fig_p05_1")
