@@ -1,0 +1,45 @@
+# ==================== PROBLEM 14: HYPER-PARAMETER SEARCH EFFICIENCY ====================
+def decode(u):
+    lerp = lambda a, b, t: float(np.exp(np.log(a) + t * (np.log(b) - np.log(a))))
+    return dict(C=lerp(0.01, 100, u[0]), min_df=int(round(lerp(1, 12, u[1]))), ngram_hi=1 + min(int(u[2] * 3), 2), pos_weight=lerp(1, 10, u[3]))
+
+def build_pipe(h):
+    return make_pipeline(TfidfVectorizer(ngram_range=(1, h["ngram_hi"]), min_df=h["min_df"], sublinear_tf=True),
+                         LogisticRegression(C=h["C"], class_weight={0: 1, 1: h["pos_weight"]}, max_iter=2000))
+
+def objective(u):
+    m = build_pipe(decode(u)).fit(texts[TR], y[TR]); return average_precision_score(y[VA], m.predict_proba(texts[VA])[:, 1])
+
+def bayes_opt(budget, n_init, seed):
+    """Gaussian-process Bayesian optimisation with Expected Improvement (Matern-5/2, 3000 random candidates per step)."""
+    r = np.random.default_rng(seed); U = list(r.random((n_init, 4))); Y = [objective(u) for u in U]
+    while len(U) < budget:
+        gp = GaussianProcessRegressor(CK(1.0) * Matern([0.5] * 4, nu=2.5) + WhiteKernel(1e-4), normalize_y=True, n_restarts_optimizer=2, random_state=seed).fit(np.array(U), Y)
+        cand = r.random((3000, 4)); mu, sd = gp.predict(cand, return_std=True); sd = np.maximum(sd, 1e-9); z = (mu - max(Y)) / sd
+        ei = (mu - max(Y)) * norm.cdf(z) + sd * norm.pdf(z); u = cand[np.argmax(ei)]; U.append(u); Y.append(objective(u))
+    return np.array(U), np.array(Y)
+
+def p14():
+    BUD = 36; res = {}; tm = {}
+    grid_pts = [np.array(p) for p in itertools.product([.15, .5, .85], [.15, .5, .85], [.25, .75], [.25, .75])]  # 3x3x2x2 = 36
+    t = time.time(); Yg = np.array([objective(u) for u in grid_pts]); tm["grid"] = time.time() - t; res["Grid search"] = [(np.array(grid_pts), Yg)]; t = time.time()
+    res["Random search"], res["Bayesian opt (GP-EI)"] = [], []
+    for s in range(3): U = np.random.default_rng(100 + s).random((BUD, 4)); res["Random search"].append((U, np.array([objective(u) for u in U])))
+    tm["random"] = (time.time() - t) / 3; t = time.time()
+    for s in range(3): res["Bayesian opt (GP-EI)"].append(bayes_opt(BUD, 8, 200 + s))
+    tm["bayes"] = (time.time() - t) / 3
+    overall = max(Y.max() for v in res.values() for _, Y in v); target = overall - 0.002; rows = []; curves = {}
+    for name, runs in res.items():
+        bsf = np.array([np.maximum.accumulate(Y) for _, Y in runs]); curves[name] = bsf; reach = [int(np.argmax(b >= target)) + 1 if (b >= target).any() else np.nan for b in bsf]
+        bi = [U[np.argmax(Y)] for U, Y in runs]; te = [average_precision_score(y[TE], build_pipe(decode(u)).fit(texts[TR | VA], y[TR | VA]).predict_proba(texts[TE])[:, 1]) for u in bi]
+        rows.append(dict(method=name, runs=len(runs), best_valid_PRAUC=bsf[:, -1].mean(), sd=bsf[:, -1].std(), after_10_evals=bsf[:, 9].mean(), after_20_evals=bsf[:, 19].mean(),
+                         runs_reaching_target=f"{int(np.sum(~np.isnan(reach)))}/{len(runs)}", mean_evals_when_reached=np.nanmean(reach) if not np.all(np.isnan(reach)) else np.nan, test_PRAUC_of_best=np.mean(te)))
+    R = pd.DataFrame(rows); show(R, 4)
+    print(f"\nBest validation PR-AUC seen overall = {overall:.4f}; target = within 0.002 of it. Wall-clock per {BUD}-evaluation run: grid {tm['grid']:.0f}s, random {tm['random']:.0f}s, BO {tm['bayes']:.0f}s.")
+    print("Spread of validation PR-AUC over the 36 random points:", round(np.ptp(res["Random search"][0][1]), 4), "(max - min)")
+
+    fig, ax = plt.subplots(1, 1, figsize=(7.5, 3.8))
+    for name, b in curves.items():
+        ax.plot(range(1, BUD + 1), b.mean(0), label=name, lw=2)
+        if len(b) > 1: ax.fill_between(range(1, BUD + 1), b.min(0), b.max(0), alpha=.15)
+    ax.set_xlabel("evaluations"); ax.set_ylabel("best validation PR-AUC so far"); ax.legend(); ax.set_title("Convergence (mean and min-max over 3 seeds)"); savefig("fig_p14_1")
