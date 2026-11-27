@@ -1,0 +1,48 @@
+# ==================== PROBLEM 3: FEATURE STABILITY UNDER DISTRIBUTION SHIFT ====================
+def campaign(t):
+    """Rough spam campaign of a message (keyword rules, used only to build the shift scenario)."""
+    s = t.lower()
+    if re.search(r"claim|won\b|prize|winner|award|selected|guaranteed|cash|\u00a3\d{3,}", s): return "prize"
+    if re.search(r"ringtone|tone|nokia|camera|upgrade|orange|02\b|vodafone|network|handset|mobile|contract", s): return "mobile"
+    if re.search(r"xxx|chat|dating|singles|girls|hot\b|babes|sex|lonely|fancy|flirt|date\b|love", s): return "chat/dating"
+    return "other"
+
+def p03():
+    # Constructed shift (the corpus has no timestamps): the filter is trained when only the 'prize' and 'mobile' spam campaigns exist
+    # and is then used on NEW traffic that contains unseen campaigns ('chat/dating', 'other'). Labels of the new traffic are used only for the final score.
+    camp = np.array([campaign(t) if v == 1 else "ham" for t, v in zip(texts, y)])
+    old_spam = np.isin(camp, ["prize", "mobile"]); new_spam = np.isin(camp, ["chat/dating", "other"])
+    tr = TR & ~new_spam; va = VA & ~new_spam; held = (TE | VA); te = held & (camp == "ham") | held & new_spam
+    print("Spam campaigns:", pd.Series(camp[y == 1]).value_counts().to_dict())
+    print(f"Train: {tr.sum()} messages ({y[tr].sum()} spam from old campaigns). New traffic: {te.sum()} messages ({y[te].sum()} spam from UNSEEN campaigns, {int((camp[te]=='ham').sum())} ham)")
+    vec = CountVectorizer(binary=True, min_df=5, stop_words="english").fit(texts[tr]); W = vec.transform(texts); sel = SelectKBest(chi2, k=40).fit(W[tr], y[tr])
+    words = [vec.get_feature_names_out()[i] for i in sel.get_support(indices=True)]
+    F = pd.concat([NUM.reset_index(drop=True), pd.DataFrame(sel.transform(W).toarray(), columns=["w_" + w for w in words])], axis=1); feats = list(F.columns)
+    mk = lambda: HGB(max_iter=150, learning_rate=0.08, max_leaf_nodes=8, min_samples_leaf=15, random_state=SEED)
+    base = mk().fit(F[tr], y[tr])
+    print(f"Model trained on old campaigns: AUC on old-campaign validation={auc(y[va], base.predict_proba(F[va])[:,1]):.3f}  AUC on NEW-campaign traffic={auc(y[te], base.predict_proba(F[te])[:,1]):.3f}")
+
+    # (1) domain classifier on unlabeled features: train traffic vs new traffic
+    ia = np.where(tr)[0]; ib = np.where(te)[0]; Xd = pd.concat([F.iloc[ia], F.iloc[ib]]); yd = np.r_[np.zeros(len(ia)), np.ones(len(ib))]; cvp = np.zeros(len(yd))
+    for a, b in StratifiedKFold(4, shuffle=True, random_state=0).split(Xd, yd): cvp[b] = mk().fit(Xd.iloc[a], yd[a]).predict_proba(Xd.iloc[b])[:, 1]
+    print(f"Domain classifier (train vs new traffic, no labels) CV-AUC = {auc(yd, cvp):.3f} (0.5 = no shift)")
+
+    # (2) per-feature PSI / KS; (3) label-relationship drift INSIDE the labelled history: window A = prize campaign vs ham, window B = mobile campaign vs other ham
+    r = np.random.default_rng(0); ham_half = r.random(len(df)) < 0.5
+    wa = tr & ((camp == "prize") | ((camp == "ham") & ham_half)); wb = tr & ((camp == "mobile") | ((camp == "ham") & ~ham_half))
+    t = pd.DataFrame({"PSI_new": [psi(F[f][tr], F[f][te]) for f in feats], "KS_new": [stats.ks_2samp(F[f][tr], F[f][te]).statistic for f in feats]}, index=feats)
+    t["AUC_win_A"] = [auc(y[wa], F[f][wa]) - 0.5 for f in feats]; t["AUC_win_B"] = [auc(y[wb], F[f][wb]) - 0.5 for f in feats]
+    t["relation_shift"] = (t.AUC_win_B - t.AUC_win_A).abs(); t["UNSTABLE"] = (t.PSI_new > 0.10) | (t.relation_shift > 0.05)
+    print("\nPer-feature stability table (PSI>0.1 = covariate shift; relation_shift>0.05 = label relationship differs between campaign windows)"); show(t.sort_values("PSI_new", ascending=False).head(14), 3)
+    unstable = list(t.index[t.UNSTABLE]); stable = list(t.index[~t.UNSTABLE]); print("\nUNSTABLE:", unstable); print("STABLE:", stable)
+
+    rows = []
+    def ev(cols, name):
+        m = mk().fit(F.loc[tr, cols], y[tr]); p = m.predict_proba(F.loc[te, cols])[:, 1]; lo, hi = boot_ci(auc, y[te], p, B=150)
+        rows.append(dict(model=name, n_feats=len(cols), AUC_old_valid=auc(y[va], m.predict_proba(F.loc[va, cols])[:, 1]), AUC_new=auc(y[te], p), CI95=f"[{lo:.3f}, {hi:.3f}]", PR_AUC_new=average_precision_score(y[te], p)))
+    ev(feats, "all features"); ev(stable, "stable features only"); ev(unstable, "unstable features only"); ev([f for f in feats if f.startswith("w_")], "word features only")
+    R = pd.DataFrame(rows); print("\nRESULT (trained on old campaigns, scored on unseen campaigns)"); show(R)
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 5)); tt = t.sort_values("PSI_new").tail(14)
+    ax[0].barh(tt.index, tt.PSI_new, color=["#c0392b" if u else "#4c78a8" for u in tt.UNSTABLE]); ax[0].axvline(0.1, ls="--", c="k"); ax[0].set_title("PSI: train traffic -> new traffic (top 14)")
+    ax[1].bar(range(len(R)), R.AUC_new, color="#4c78a8"); ax[1].set_xticks(range(len(R))); ax[1].set_xticklabels(["all", "stable", "unstable", "words"]); ax[1].set_ylim(0.5, 1); ax[1].set_title("AUC on unseen-campaign traffic"); savefig("fig_p03_1")
