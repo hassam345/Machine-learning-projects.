@@ -1,0 +1,61 @@
+# ==================== PROBLEM 18: STREAMING SIMULATION, DECAY DETECTION, AUTO-RETRAINING ====================
+LEET = {"o": "0", "i": "1", "e": "3", "a": "@", "s": "$"}
+def obfuscate(t, rng, p=0.35):
+    """Spammer adaptation: letters are swapped for look-alike symbols (fr33, w1n, pr1z3) to dodge word filters."""
+    return "".join(LEET[c] if (c in LEET and rng.random() < p) else c for c in t)
+
+def page_hinkley(x, delta=0.005, lam=0.25):
+    """Page-Hinkley test for an INCREASE in the mean of a stream (here the batch miss rate). Returns alarm index or None."""
+    mean, cum, cmin = 0.0, 0.0, 0.0
+    for i, v in enumerate(x):
+        mean += (v - mean) / (i + 1); cum += v - mean - delta; cmin = min(cmin, cum)
+        if cum - cmin > lam and i > 2: return i
+    return None
+
+def p18():
+    M, DELAY, WIN, INIT, DRIFT = 24, 2, 8, 4, 12  # 24 batches, labels arrive 2 batches late, retrain on last 8 labelled batches
+    B = np.array_split(np.arange(len(df)), M); r = np.random.default_rng(0); T = texts.copy()
+    for t in range(DRIFT, M):  # from batch 12 on every spam message is obfuscated (simulated concept drift)
+        for i in B[t]:
+            if y[i] == 1: T[i] = obfuscate(T[i], r)
+    print(f"Stream: {M} batches of ~{len(B[0])} messages in file order; first {INIT} batches used for the initial model; label delay {DELAY} batches; drift planted at batch {DRIFT}.")
+    print("Example of the drift (first spam message of batch 12):", T[[i for i in B[DRIFT] if y[i] == 1][0]][:50])
+    mk = lambda: base_model(10); cat = lambda ts: np.concatenate([B[t] for t in ts])
+    def fit_window(hi):
+        idx = cat(range(max(0, hi - WIN + 1), hi + 1)); hold = cat([hi - 1, hi]); tr_ = np.setdiff1d(idx, hold); m = mk().fit(T[tr_], y[tr_])
+        return mk().fit(T[idx], y[idx]), f1_score(y[hold], (m.predict_proba(T[hold])[:, 1] >= 0.5).astype(int))
+
+    hv = HashingVectorizer(n_features=2 ** 18, ngram_range=(1, 2), alternate_sign=False, norm="l2")
+    def new_sgd():
+        s = SGDClassifier(loss="log_loss", alpha=2e-6, random_state=SEED); ii = cat(range(INIT))
+        for _ in range(10): s.partial_fit(hv.transform(T[ii]), y[ii], classes=[0, 1])
+        return s
+
+    static, _ = fit_window(INIT - 1); online = new_sgd(); trig, ref = fit_window(INIT - 1); sched = trig; deploy_t = INIT; sched_t = INIT
+    names = ["static", "online SGD", "triggered retrain", "scheduled retrain (every 3)"]; P = {k: {} for k in names}; trig_events, trig_reason, sched_events, hist = [], [], [], {}
+    for t in range(INIT, M):
+        i = B[t]; P["static"][t] = static.predict_proba(T[i])[:, 1]; P["online SGD"][t] = online.predict_proba(hv.transform(T[i]))[:, 1]
+        P["triggered retrain"][t] = trig.predict_proba(T[i])[:, 1]; hist[t] = P["triggered retrain"][t]; P["scheduled retrain (every 3)"][t] = sched.predict_proba(T[i])[:, 1]
+        b = t - DELAY  # newest batch whose labels have arrived
+        if b >= INIT:
+            online.partial_fit(hv.transform(T[B[b]]), y[B[b]]); wins = list(range(max(deploy_t, b - 2), b + 1))
+            if len(wins) >= 3:
+                ii = cat(wins); roll = f1_score(y[ii], (np.concatenate([hist[w] for w in wins]) >= 0.5).astype(int))
+                miss = [1 - recall_score(y[B[w]], (hist[w] >= 0.5).astype(int)) for w in range(deploy_t, b + 1)]; ph = len(miss) >= 4 and page_hinkley(miss) is not None
+                if (roll < ref - 0.08 or ph) and (t - deploy_t) >= DELAY + 2:
+                    trig, ref = fit_window(b); deploy_t = t + 1; trig_events.append(t); trig_reason.append(f"rolling F1 {roll:.3f} < ref-0.08" if roll < ref - 0.08 else "Page-Hinkley alarm on miss rate")
+            if (t - sched_t) >= 3: sched, _ = fit_window(b); sched_t = t; sched_events.append(t)
+
+    f1b = {k: {t: f1_score(y[B[t]], (P[k][t] >= 0.5).astype(int)) for t in P[k]} for k in P}; rcb = {k: {t: recall_score(y[B[t]], (P[k][t] >= 0.5).astype(int)) for t in P[k]} for k in P}
+    roll_f1 = {k: pd.Series({t: f1_score(y[cat(range(t - 2, t + 1))], (np.concatenate([P[k][w] for w in range(t - 2, t + 1)]) >= 0.5).astype(int)) for t in range(INIT + 2, M)}) for k in P}
+    miss_static = [1 - rcb["static"][t] for t in sorted(P["static"])]; ph = page_hinkley(miss_static); print("Page-Hinkley alarm on the STATIC model's miss-rate stream at batch:", (INIT + ph if ph is not None else None))
+    print("Automatic retraining triggers (batch, reason):", list(zip(trig_events, trig_reason))); print("Scheduled retraining batches:", sched_events)
+    rows = []
+    for k in P:
+        f, rc = pd.Series(f1b[k]), pd.Series(rcb[k]); rows.append(dict(strategy=k, F1_pre_drift=f[INIT:DRIFT].mean(), F1_post_drift=f[DRIFT:].mean(),
+                                                                      F1_last6=f[M - 6:].mean(), recall_last6=rc[M - 6:].mean(), retrains={"static": 0, "online SGD": "per-batch update", "triggered retrain": len(trig_events), "scheduled retrain (every 3)": len(sched_events)}[k]))
+    show(pd.DataFrame(rows), 4)
+
+    fig, ax = plt.subplots(1, 1, figsize=(9, 3.9))
+    for k in roll_f1: ax.plot(roll_f1[k].index, roll_f1[k].values, label=k, lw=2)
+    ax.axvline(DRIFT, c="k", ls="--"); [ax.axvline(t, c="r", ls=":") for t in trig_events]; ax.set_xlabel("batch"); ax.set_ylabel("rolling 3-batch F1 (prequential)"); ax.legend(fontsize=7); ax.set_title("Streaming: decay after obfuscation drift (black = drift, red = trigger)"); savefig("fig_p18_1")
