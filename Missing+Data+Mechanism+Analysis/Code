@@ -1,0 +1,52 @@
+# ==================== PROBLEM 2: MISSING-DATA MECHANISMS ====================
+def inject_missing(d, seed=11):
+    """Four missingness patterns with KNOWN mechanisms on the numeric SMS features (truth is kept for validation)."""
+    rng = np.random.default_rng(seed); sg = lambda v: 1 / (1 + np.exp(-v)); m = d.copy(); mk = {}
+    p = {"n_digits": sg(-3.2 + 0.012 * (d.n_chars - 80) + 1.5 * d.has_currency),    # MAR: depends on observed columns
+         "avg_word_len": np.where(d.avg_word_len > 5.2, 0.40, 0.04),               # MNAR: depends on its own value
+         "max_digit_run": sg(-3.0 + 1.4 * d.has_url),                              # MAR via has_url
+         "n_upper": np.full(len(d), 0.08)}                                         # MCAR
+    for c, pr in p.items(): mk[c] = rng.random(len(d)) < pr; m[c] = m[c].mask(mk[c])
+    return m, mk
+
+def lrt_pvalue(Z, T, R):
+    lr = lambda A: LogisticRegression(C=1e6, max_iter=500).fit(A, R); ll = lambda mdl, A: log_loss(R, mdl.predict_proba(A)[:, 1], normalize=False)
+    r0, A1 = lr(Z), np.hstack([Z, T]); r1 = lr(A1); stat = 2 * (ll(r1, A1) - ll(r0, Z)); return stats.chi2.sf(max(stat, 0), T.shape[1])
+
+def p02():
+    dm, mk = inject_missing(NUM); mc = list(mk)
+    print("Missing rate per column:"); print(dm[mc].isna().mean().round(3).to_string())
+    obs = [c for c in NUMC if c not in mc]; Z = pd.concat([NUM[obs], df.y.rename("label")], axis=1).astype(float); Zs = StandardScaler().fit_transform(Z)
+    rows = []
+    for c in mc:
+        R = mk[c].astype(int); cv = np.zeros(len(R))
+        for a, b in KFold(5, shuffle=True, random_state=0).split(Z): cv[b] = HGB(max_iter=100, random_state=SEED).fit(Z.iloc[a], R[a]).predict_proba(Z.iloc[b])[:, 1]
+        a_auc = auc(R, cv); pv = [stats.mannwhitneyu(Z[k][R == 1], Z[k][R == 0]).pvalue for k in Z.columns if Z[k].nunique() > 2]
+        n_sig = int(np.sum(np.array(pv) < 0.05 / len(pv))); p_or = lrt_pvalue(Zs, StandardScaler().fit_transform(NUM[[c]]), R)
+        verdict = "MCAR" if (a_auc < 0.55 and p_or >= 0.01) else ("MNAR" if p_or < 0.01 else "MAR")
+        rows.append(dict(column=c, miss_rate=R.mean(), AUC_R_from_observed=a_auc, n_sig_covariates=n_sig, oracle_LRT_p=p_or, VERDICT=verdict))
+    D = pd.DataFrame(rows); print("\nMechanism diagnosis"); show(D, 4)
+    print("Rule: AUC<0.55 & no dependence on own value -> MCAR; AUC>=0.55 & no own-value dependence -> MAR; own-value dependence -> MNAR.\n (The oracle test needs the true values, so it only works in simulation; with real data MNAR must be argued from domain knowledge.)")
+
+    ind = pd.DataFrame({f"miss_{c}": mk[c].astype(int) for c in mc}); out = []; err = []
+    def build(st):
+        d = dm.copy()
+        if st == "median": d[mc] = SimpleImputer(strategy="median").fit(d.loc[TR, mc]).transform(d[mc])
+        if st == "mice": it = IterativeImputer(estimator=BayesianRidge(), max_iter=8, random_state=0).fit(d.loc[TR, NUMC]); d[NUMC] = it.transform(d[NUMC])
+        return d.join(ind)
+
+    for st in ["median", "mice", "native"]:
+        Xm = build(st)
+        if st != "native":
+            for c in mc: e = Xm.loc[mk[c], c] - NUM.loc[mk[c], c]; err.append(dict(strategy=st, column=c, NRMSE=np.sqrt((e ** 2).mean()) / NUM[c].std(), mean_bias=e.mean()))
+        for mname, mdl in [("HGB", HGB(max_iter=150, random_state=SEED)), ("LogReg", make_pipeline(StandardScaler(), SimpleImputer(), LogisticRegression(C=1, max_iter=1000)))]:
+            if st == "native" and mname == "LogReg": continue
+            mdl.fit(Xm[TR], y[TR]); p = mdl.predict_proba(Xm[TE])[:, 1]; out.append(dict(strategy=st, model=mname, AUC_test=auc(y[TE], p), logloss=log_loss(y[TE], p)))
+    cc = ~np.any([mk[c] for c in mc], axis=0); Xm = build("native"); m = HGB(max_iter=150, random_state=SEED).fit(Xm[TR & cc], y[TR & cc]); p = m.predict_proba(Xm[TE])[:, 1]
+    out.append(dict(strategy=f"complete-case (keeps {cc[TR].mean():.0%} of train)", model="HGB", AUC_test=auc(y[TE], p), logloss=log_loss(y[TE], p)))
+    m = HGB(max_iter=150, random_state=SEED).fit(NUM[TR], y[TR]); p = m.predict_proba(NUM[TE])[:, 1]; out.append(dict(strategy="ORACLE (no missing data)", model="HGB", AUC_test=auc(y[TE], p), logloss=log_loss(y[TE], p)))
+    print("\nImputation accuracy on the masked cells (vs hidden truth)"); show(pd.DataFrame(err)); print("\nDownstream model impact (numeric features only, train 60% / test 20%)"); show(pd.DataFrame(out))
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.4))
+    ax[0].bar(D.column, D.AUC_R_from_observed, color="#4c78a8"); ax[0].axhline(0.55, ls="--", c="k"); ax[0].set_title("How well can observed data predict 'is missing'?"); ax[0].set_ylabel("CV AUC"); ax[0].tick_params(axis="x", rotation=20)
+    ax[1].bar(D.column, D.miss_rate, color="#e45756"); ax[1].set_title("Missing rate"); ax[1].tick_params(axis="x", rotation=20); savefig("fig_p02_1")
