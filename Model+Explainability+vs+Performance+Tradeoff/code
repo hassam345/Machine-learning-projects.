@@ -1,0 +1,42 @@
+# ==================== PROBLEM 4: EXPLAINABILITY vs PERFORMANCE ====================
+def shapley_sampling(model, Xb, Xe, n_perm=20, seed=0):
+    """Monte-Carlo Shapley values (Strumbelj & Kononenko) for P(spam); interventional baseline."""
+    r = np.random.default_rng(seed); Xe_, Xb_ = Xe.values, Xb.values; n, d = Xe_.shape; phi = np.zeros((n, d)); f = lambda A: model.predict_proba(A)[:, 1]
+    for _ in range(n_perm):
+        order = r.permutation(d); cur = Xb_[r.integers(0, len(Xb), n)].copy(); prev = f(cur)
+        for j in order: cur[:, j] = Xe_[:, j]; new = f(cur); phi[:, j] += new - prev; prev = new
+    return phi / n_perm
+
+def p04():
+    vec = CountVectorizer(binary=True, min_df=5, stop_words="english").fit(texts[TR]); W = vec.transform(texts); sel = SelectKBest(chi2, k=60).fit(W[TR], y[TR])
+    words = [vec.get_feature_names_out()[i] for i in sel.get_support(indices=True)]
+    F = pd.concat([NUM.reset_index(drop=True), pd.DataFrame(sel.transform(W).toarray(), columns=["w_" + w for w in words])], axis=1); feats = list(F.columns)
+    bb = HGB(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=10, random_state=SEED).fit(F[TR], y[TR])
+    lr = make_pipeline(StandardScaler(), LogisticRegression(C=0.5, max_iter=2000)).fit(F[TR], y[TR])
+    dt = DecisionTreeClassifier(max_depth=3, min_samples_leaf=20, random_state=SEED).fit(F[TR], y[TR])
+    full = base_model().fit(texts[TR], y[TR]); rows = []
+    for name, m, X_, npar in [("Black box: HGB 300 trees x 31 leaves", bb, F, 300 * 31), ("Logistic regression (70 features)", lr, F, len(feats) + 1),
+                              ("Decision tree depth 3", dt, F, dt.get_n_leaves())]:
+        for per, mkk in [("valid", VA), ("test", TE)]:
+            p = m.predict_proba(X_[mkk])[:, 1]; r = metrics(y[mkk], p); rows.append(dict(model=name, period=per, AUC=r["AUC"], F1=r["F1"], logloss=log_loss(y[mkk], p), Brier=brier_score_loss(y[mkk], p), n_parameters=npar))
+    for per, mkk in [("valid", VA), ("test", TE)]:
+        p = full.predict_proba(texts[mkk])[:, 1]; r = metrics(y[mkk], p); rows.append(dict(model="Reference: TF-IDF LogReg (full vocabulary)", period=per, AUC=r["AUC"], F1=r["F1"], logloss=log_loss(y[mkk], p), Brier=brier_score_loss(y[mkk], p), n_parameters=len(full[-1].coef_[0]) + 1))
+    P = pd.DataFrame(rows).sort_values(["period", "model"]).reset_index(drop=True); print("PERFORMANCE"); show(P)
+
+    pi = permutation_importance(bb, F[VA], y[VA], scoring="roc_auc", n_repeats=5, random_state=0); perm = pd.Series(pi.importances_mean, index=feats)
+    idx = np.random.default_rng(1).choice(np.where(TE)[0], 120, replace=False); Xb = F[TR].sample(100, random_state=0)
+    phi = shapley_sampling(bb, Xb, F.iloc[idx]); shap_g = pd.Series(np.abs(phi).mean(0), index=feats)
+    lr_imp = pd.Series(np.abs(lr[-1].coef_[0]), index=feats); dt_imp = pd.Series(dt.feature_importances_, index=feats)
+    I = pd.DataFrame({"perm_importance (BB)": perm, "Shapley (BB)": shap_g, "|coef| (LogReg)": lr_imp, "tree_importance (DT)": dt_imp})
+    print("\nTOP-10 features by Shapley (black box):"); show(I.sort_values("Shapley (BB)", ascending=False).head(10), 4)
+    print("\nSpearman rank agreement between explanations:"); show(I.corr(method="spearman"), 2)
+    eff = np.abs(phi.sum(1) + bb.predict_proba(Xb)[:, 1].mean() - bb.predict_proba(F.iloc[idx])[:, 1]).mean(); print(f"\nShapley efficiency gap (sum(phi)+base vs f(x)), mean abs = {eff:.4f} (sampling error)")
+    fid = np.corrcoef(lr.predict_proba(F[VA])[:, 1], bb.predict_proba(F[VA])[:, 1])[0, 1] ** 2; print(f"Fidelity of the logistic model to the black box (R2 of predicted probabilities, valid) = {fid:.3f}")
+
+    g = lambda per, mod, col: P[(P.period == per) & (P.model.str.startswith(mod))][col].iloc[0]
+    print("\nTRADE-OFF (black box minus logistic regression; negative = black box is worse):")
+    for per in ["valid", "test"]: print(f" {per:6s} : dAUC {g(per, 'Black', 'AUC')-g(per, 'Logistic', 'AUC'):+.4f}  dF1 {g(per, 'Black', 'F1')-g(per, 'Logistic', 'F1'):+.4f}")
+    print(f" parameters {300*31} -> {len(feats)+1} ({(len(feats)+1)/(300*31):.2%} of the size); logistic explanations are exact and global.")
+    top = pd.Series(full[-1].coef_[0], index=full[0].get_feature_names_out()).sort_values(); print("Most 'ham' words:", list(top.index[:6])); print("Most 'spam' words:", list(top.index[-8:][::-1]))
+
+    fig, ax = plt.subplots(1, 1, figsize=(9, 5)); Z = (I / I.max()).sort_values("Shapley (BB)").tail(14); Z.plot.barh(ax=ax, width=0.8); ax.set_title("Normalised global importance: black box vs interpretable models"); savefig("fig_p04_1")
